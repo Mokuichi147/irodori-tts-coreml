@@ -42,6 +42,8 @@ public final class IrodoriEngine: @unchecked Sendable {
     private var modelURL: URL?
     private var referenceDigest: SHA256.Digest?
     private var watermarker: WatermarkRuntime?
+    /// Irodori-TTS v5 bundles read `[descriptions]` and scope tags such as `<whisper>` in the text.
+    private var preservesTags = false
 
     public init() {}
 
@@ -68,6 +70,7 @@ public final class IrodoriEngine: @unchecked Sendable {
             self.watermarker = nil
             try self.native.loadModel(atPath: url.path, useCoreML: true, fastDiT: true)
             self.watermarker = try WatermarkRuntime(root: url)
+            self.preservesTags = ModelBundle.isV5(at: url)
             self.modelURL = url
             return (ProcessInfo.processInfo.systemUptime - start) * 1000
         }
@@ -102,9 +105,10 @@ public final class IrodoriEngine: @unchecked Sendable {
             try await self.perform {
                 try cancellation.check()
                 guard self.modelURL != nil else { throw IrodoriError.invalid("Prepare a model first") }
-                let prepared = rawText ? text : SpeechText.prepare(text)
+                let tags = self.preservesTags
+                let prepared = rawText ? text : SpeechText.prepare(text, preserveTags: tags)
                 let shouldSplit = splitSentences && !rawText
-                var pending = shouldSplit ? SpeechText.sentences(prepared) : [prepared]
+                var pending = shouldSplit ? SpeechText.sentences(prepared, preserveTags: tags) : [prepared]
                 guard !prepared.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !pending.isEmpty else {
                     throw IrodoriError.invalid("No speakable text")
                 }
@@ -161,7 +165,7 @@ public final class IrodoriEngine: @unchecked Sendable {
                         synthesisMs += (ProcessInfo.processInfo.systemUptime - sentenceStart) * 1000
                         // The engine rejects length limits before producing PCM. Never replay emitted audio.
                         if shouldSplit && !emitted && error.localizedDescription.contains("sentence exceeds model limit"),
-                           let parts = SpeechText.bisect(sentence) {
+                           let parts = SpeechText.bisect(sentence, preserveTags: tags) {
                             pending.insert(contentsOf: parts, at: 0)
                         } else { throw error }
                     }
@@ -187,8 +191,10 @@ public final class IrodoriEngine: @unchecked Sendable {
             self.referenceDigest = nil
             let caches = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask,
                                                       appropriateFor: nil, create: false)
-            let directory = caches.appendingPathComponent("irodori-reference-coreml-v1")
-            if FileManager.default.fileExists(atPath: directory.path) { try FileManager.default.removeItem(at: directory) }
+            for name in ["irodori-reference-coreml-v1", "irodori-reference-coreml-v5"] {
+                let directory = caches.appendingPathComponent(name)
+                if FileManager.default.fileExists(atPath: directory.path) { try FileManager.default.removeItem(at: directory) }
+            }
         }
     }
 

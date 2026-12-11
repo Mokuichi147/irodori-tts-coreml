@@ -2,6 +2,7 @@
 #import "IrodoriTextConditioning.h"
 #include "IrodoriPcmPrefix.h"
 #include "IrodoriSamplingSchedule.h"
+#include "IrodoriV5Text.h"
 #import <CommonCrypto/CommonDigest.h>
 #import <CoreML/CoreML.h>
 #include <mach/mach.h>
@@ -226,14 +227,19 @@ class Engine {
       vocab_[piece] = {static_cast<int64_t>(id), [entry[1] floatValue]};
       maxPieceBytes_ = std::max(maxPieceBytes_, piece.size());
     }
+    for (NSDictionary *added in json[@"added_tokens"]) {
+      if (![added isKindOfClass:NSDictionary.class] || ![added[@"content"] isKindOfClass:NSString.class]) continue;
+      addedTokens_.push_back({[added[@"content"] UTF8String], [added[@"id"] longLongValue]});
+    }
     NSString *rootPath = [NSString stringWithUTF8String:root.c_str()];
+    loadV5Manifest(rootPath);
     if (@available(iOS 17.0, *)) {
       if (useCoreML_) {
         const bool useMixedLinear = fastDiT_ || [[[NSProcessInfo processInfo] arguments]
           containsObject:@"--irodori-dit-mixed-linear"];
         const bool useMixedMlp = [[[NSProcessInfo processInfo] arguments]
           containsObject:@"--irodori-dit-mixed-mlp"];
-        NSArray<NSString *> *ditFilenames = useMixedLinear ?
+        NSArray<NSString *> *ditFilenames = v5_ ? v5DitFilenames() : useMixedLinear ?
           @[@"dit_step_cached_mixed_linear_768.mlpackage",
             @"dit_step_cached_mixed_linear_128.mlpackage",
             @"dit_step_cached_fp32_128.mlpackage",
@@ -277,6 +283,12 @@ class Engine {
             maxLatentFrames_ = [filename containsString:@"_768."] ? 768 :
               ([filename containsString:@"_128."] ? 128 : 64);
             maxTextTokens_ = maxLatentFrames_ == 768 ? 256 : 64;
+            if (v5_) {
+              // v5 packages take projected key/value states and have no cached prefix.
+              nativeDitCached_ = true;
+              maxLatentFrames_ = v5MaxLatentFrames_;
+              maxTextTokens_ = v5MaxTextTokens_;
+            }
             break;
           }
           NSLog(@"Irodori native Core ML DiT unavailable: %@", coreMLError);
@@ -485,8 +497,9 @@ class Engine {
       }
     }
 #if defined(IRODORI_COREML_ONLY)
-    if (!nativeDit_ || !nativeDitCached_ || ![nativeDitPrecision_ isEqual:@"mixed-linear"] || !stagedDecoder_ ||
-        !hasValidatedSplitContext(rootPath))
+    if (!nativeDit_ || !stagedDecoder_ ||
+        (!v5_ && (!nativeDitCached_ || ![nativeDitPrecision_ isEqual:@"mixed-linear"] ||
+                  !hasValidatedSplitContext(rootPath))))
       throw std::runtime_error("Incomplete Core ML-only model bundle");
 #endif
     splitDecoder_ = true;
@@ -502,7 +515,7 @@ class Engine {
     std::vector<std::string> names = {"text_encoder", "speaker_encoder", "duration",
                                       "dacvae_encode"};
     if (!nativeDit_ || nativeDitCached_) {
-      splitContext_ = hasValidatedSplitContext(rootPath);
+      splitContext_ = v5_ || hasValidatedSplitContext(rootPath);
       if (splitContext_) {
         names.push_back("context_kv_text");
         names.push_back("context_kv_speaker");
@@ -512,6 +525,11 @@ class Engine {
     }
     if (!nativeDit_) {
       names.push_back("dit_step");
+    }
+    if (v5_) {
+      // v5 has a separate style (caption) backbone and style key/value projection.
+      names.push_back("caption_encoder");
+      names.push_back("context_kv_caption");
     }
     if (stagedDecoder_) {
       names.push_back("decoder_stage_0");
@@ -601,7 +619,17 @@ class Engine {
     double sumSquares = 0;
     for (float sample : waveform) sumSquares += sample * sample;
     double rms = std::sqrt(sumSquares / waveform.size());
-    if (rms > 1e-5) {
+    if (v5_) {
+      // Upstream v5 normalizes the reference to -16 LUFS (audiotools), then scales the
+      // peak down to 1 if needed. The v4.1 path below keeps its RMS approximation.
+      const double gain = std::pow(10.0, (-16.0 - irodori_v5::IntegratedLoudness48k(waveform)) / 20.0);
+      float peak = 0;
+      for (float &sample : waveform) {
+        sample = static_cast<float>(sample * gain);
+        peak = std::max(peak, std::abs(sample));
+      }
+      if (peak > 1.f) for (float &sample : waveform) sample /= peak;
+    } else if (rms > 1e-5) {
       float scale = static_cast<float>(std::pow(10.0, -16.0 / 20.0) / rms);
       float peak = 0;
       for (float sample : waveform) peak = std::max(peak, std::abs(sample * scale));
@@ -618,14 +646,24 @@ class Engine {
       throw std::runtime_error("Reference encoder returned invalid latent shape");
     }
 #if defined(IRODORI_COREML_ONLY)
-    if (frames < 4) throw std::runtime_error("Reference audio needs at least four latent frames (160 ms)");
+    if (!v5_ && frames < 4) throw std::runtime_error("Reference audio needs at least four latent frames (160 ms)");
 #endif
+    std::vector<float> referenceMask(frames, 1.f);
+    if (v5_ && frames % 4) {
+      // The v5 speaker encoder reads patches of four frames. Pad the last patch with
+      // masked zero frames, as upstream does.
+      const int64_t padded = (frames + 3) / 4 * 4;
+      latent.floats.resize(padded * 32, 0.f);
+      latent.shape[1] = padded;
+      referenceMask.resize(padded, 0.f);
+      frames = padded;
+    }
     // Keep the entire reference latent. v4.1 was trained with up to 120 s of
     // reference audio; silently taking only the first 100 frames changed the
     // selected speaker and made longer references behave unpredictably.
     Tensors speakerInputs;
     speakerInputs.emplace("ref_latent", std::move(latent));
-    speakerInputs.emplace("mask", Tensor::f({1, frames}, std::vector<float>(frames, 1.f)));
+    speakerInputs.emplace("mask", Tensor::f({1, frames}, std::move(referenceMask)));
     referenceSpeaker_ = run("speaker_encoder", speakerInputs);
   }
 
@@ -681,7 +719,7 @@ class Engine {
     if (sessions_.count(name)) return;
 #if defined(IRODORI_COREML_ONLY)
     sessions_.emplace(name, std::make_unique<IrodoriCoreMLSession>(
-      [NSString stringWithUTF8String:root_.c_str()], name));
+      [NSString stringWithUTF8String:root_.c_str()], name, v5_));
 #else
     const std::string filename = name == "text_encoder" && quantizedTextEncoder_ ?
       "text_encoder_qint8.onnx" : name + ".onnx";
@@ -718,7 +756,8 @@ class Engine {
     NSFileManager *files = [NSFileManager defaultManager];
     NSString *directory = [cacheBase stringByAppendingPathComponent:
 #if defined(IRODORI_COREML_ONLY)
-      @"irodori-reference-coreml-v1"];
+      // v4.1 and v5 speaker features have the same shape; keep them apart.
+      v5_ ? @"irodori-reference-coreml-v5" : @"irodori-reference-coreml-v1"];
 #else
       @"irodori-reference-v1"];
 #endif
@@ -814,7 +853,13 @@ class Engine {
       [normalized replaceOccurrencesOfString:pair[0] withString:pair[1]
                                     options:0 range:NSMakeRange(0, normalized.length)];
     }
-    std::string s = normalized.UTF8String;
+    std::vector<int64_t> result{1}; // Upstream prepends BOS and omits EOS.
+    appendUnigram(normalized.UTF8String, result);
+    return result;
+  }
+
+  // Unigram (Viterbi) pieces of one UTF-8 string, with byte fallback.
+  void appendUnigram(const std::string &s, std::vector<int64_t> &result) const {
     std::vector<size_t> boundaries{0};
     for (size_t p = 1; p < s.size(); ++p) {
       if ((static_cast<unsigned char>(s[p]) & 0xC0) != 0x80) boundaries.push_back(p);
@@ -850,15 +895,50 @@ class Engine {
       }
     }
     std::reverse(reversed.begin(), reversed.end());
-    std::vector<int64_t> result{1}; // Upstream prepends BOS and omits EOS.
-    for (int64_t id : reversed) {
-      result.push_back(id);
+    result.insert(result.end(), reversed.begin(), reversed.end());
+  }
+
+  // v5 tokenization of already normalized text: added tokens (the scope tags among
+  // them) are matched first, leftmost-longest; the text between them goes through the
+  // Metaspace pre-tokenizer (space to U+2581, no prefix, no split) and the Unigram model.
+  std::vector<int64_t> tokenizeV5(NSString *source) const {
+    const std::string s = source.UTF8String;
+    std::vector<int64_t> result{1};
+    std::string segment;
+    auto flush = [&] {
+      if (segment.empty()) return;
+      std::string replaced;
+      for (char c : segment) {
+        if (c == ' ') replaced += "\xE2\x96\x81";
+        else replaced += c;
+      }
+      appendUnigram(replaced, result);
+      segment.clear();
+    };
+    for (size_t i = 0; i < s.size();) {
+      size_t length = 0;
+      int64_t id = 0;
+      for (const auto &token : addedTokens_) {
+        if (token.first.size() > length && s.compare(i, token.first.size(), token.first) == 0) {
+          length = token.first.size();
+          id = token.second;
+        }
+      }
+      if (length) {
+        flush();
+        result.push_back(id);
+        i += length;
+      } else {
+        segment += s[i++];
+      }
     }
+    flush();
     return result;
   }
 
   NSDictionary<NSString *, id> *synthesize(NSString *text, NSString *caption,
                                         IrodoriPcmCallback onPcm = nil) {
+    if (v5_) return synthesizeV5(text, caption, onPcm);
     const auto synthesisStarted = Clock::now();
     // Also cover callers that synthesize with the default voice without ever
     // invoking setReference. Only the encoded speaker features are needed.
@@ -1161,6 +1241,21 @@ class Engine {
     // Keep the historical timing key for existing benchmark consumers.
     metrics[@"ditSamplingMs"] = metrics[@"ditFourStepsMs"];
 
+    return finishSynthesis(std::move(latent), frames, metrics, onPcm ? &prefix : nullptr, prefix,
+                           chunkCount, streamedSamples, synthesisStarted, benchmark, initialLatent,
+                           {{@"textStateF32", &textOut.at("text_state")},
+                            {@"captionStateF32", captionState},
+                            {@"speakerStateF32", &speaker}});
+  }
+
+  // Decode a sampled latent, trim silence and package the result. Shared by v4.1 and v5.
+  NSDictionary<NSString *, id> *finishSynthesis(
+      std::vector<float> latent, int64_t frames, NSMutableDictionary *metrics,
+      IrodoriPcmPrefix *streamPrefix, IrodoriPcmPrefix &prefix, const size_t &chunkCount,
+      const size_t &streamedSamples, Clock::time_point synthesisStarted, bool benchmark,
+      NSData *initialLatent,
+      const std::vector<std::pair<NSString *, const Tensor *>> &debugStates) {
+    auto mark = Clock::now();
     if (std::any_of(latent.begin(), latent.end(),
                     [](float value) { return !std::isfinite(value); })) {
       throw std::runtime_error("DiT produced non-finite latent values");
@@ -1171,7 +1266,7 @@ class Engine {
     std::vector<float> wave;
     if (stagedDecoder_) {
       wave = decodeStaged(Tensor::f({1, frames, 32}, std::move(latent)), metrics,
-                          onPcm ? &prefix : nullptr);
+                          streamPrefix);
       metrics[@"decoderBackend"] = @"coreMLStaged2D";
     } else if (nativeDecoder_) {
       wave = decodeNative(Tensor::f({1, frames, 32}, std::move(latent)), metrics);
@@ -1187,6 +1282,15 @@ class Engine {
       metrics[@"decoderBackend"] = @"onnxFull";
     }
     metrics[@"decoderMs"] = @(elapsedMs(mark));
+    if (v5_) {
+      // Diagnostic: the decoded waveform before silence trimming (raw float32).
+      NSArray<NSString *> *arguments = [[NSProcessInfo processInfo] arguments];
+      const NSUInteger index = [arguments indexOfObject:@"--irodori-dump-latent"];
+      if (index != NSNotFound && index + 1 < arguments.count) {
+        [[NSData dataWithBytes:wave.data() length:wave.size() * sizeof(float)]
+          writeToFile:[arguments[index + 1] stringByAppendingString:@".wave"] atomically:YES];
+      }
+    }
     // Opt-in diagnostics only: distinguish a decoder failure from a playback
     // problem without changing the waveform or normal inference behavior.
     if ([[[NSProcessInfo processInfo] arguments] containsObject:@"--irodori-audio-health"]) {
@@ -1302,12 +1406,10 @@ class Engine {
         length:wave.size() * sizeof(float)];
       result[@"initialLatentF32"] = initialLatent;
       result[@"finalLatentF32"] = finalLatent;
-      result[@"textStateF32"] = [NSData dataWithBytes:textOut.at("text_state").floats.data()
-        length:textOut.at("text_state").floats.size() * sizeof(float)];
-      result[@"captionStateF32"] = [NSData dataWithBytes:captionState->floats.data()
-        length:captionState->floats.size() * sizeof(float)];
-      result[@"speakerStateF32"] = [NSData dataWithBytes:speaker.floats.data()
-        length:speaker.floats.size() * sizeof(float)];
+      for (const auto &state : debugStates) {
+        result[state.first] = [NSData dataWithBytes:state.second->floats.data()
+          length:state.second->floats.size() * sizeof(float)];
+      }
       if (!debugDitStep0_.empty()) {
         result[@"step0LatentF32"] = [NSData dataWithBytes:debugDitStep0_.data()
           length:debugDitStep0_.size() * sizeof(float)];
@@ -1323,6 +1425,320 @@ class Engine {
     metrics[@"auxiliaryHeapReliefMs"] = @(auxiliaryHeapReliefMs_);
     if (profileInference_) metrics[@"physicalFootprintEndMiB"] = @(physicalFootprintMiB());
     return result;
+  }
+
+
+  // ---------------------------------------------------------------- Irodori-TTS v5
+
+  void loadV5Manifest(NSString *rootPath) {
+    NSData *data = [NSData dataWithContentsOfFile:
+      [rootPath stringByAppendingPathComponent:@"coreml-only.json"]];
+    NSDictionary *manifest = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![manifest isKindOfClass:NSDictionary.class] ||
+        ![manifest[@"format"] isEqual:@"irodori-coreml-only-v5"]) return;
+    v5_ = true;
+    if ([manifest[@"dit"] isKindOfClass:NSString.class]) v5Dit_ = manifest[@"dit"];
+    NSDictionary *limits = manifest[@"limits"];
+    if ([limits isKindOfClass:NSDictionary.class]) {
+      if ([limits[@"text_tokens"] integerValue] > 0) v5MaxTextTokens_ = [limits[@"text_tokens"] integerValue];
+      if ([limits[@"style_tokens"] integerValue] > 0) v5MaxStyleTokens_ = [limits[@"style_tokens"] integerValue];
+      if ([limits[@"latent_frames"] integerValue] > 0) v5MaxLatentFrames_ = [limits[@"latent_frames"] integerValue];
+    }
+    // Scope tag pairs: every <name> special token that has a </name> (scope_token_pairs).
+    NSArray *special = manifest[@"text_special_tokens"];
+    const int64_t base = [manifest[@"text_vocab_size"] longLongValue];
+    if (![special isKindOfClass:NSArray.class] || base <= 0) {
+      throw std::runtime_error("Invalid v5 model manifest: special tokens");
+    }
+    for (NSUInteger i = 0; i < special.count; ++i) {
+      NSString *token = special[i];
+      if (![token hasPrefix:@"<"] || [token hasPrefix:@"</"] || ![token hasSuffix:@">"]) continue;
+      NSUInteger close = [special indexOfObject:[@"</" stringByAppendingString:[token substringFromIndex:1]]];
+      if (close != NSNotFound) v5ScopePairs_.push_back({base + (int64_t)i, base + (int64_t)close});
+    }
+    NSData *codes = [NSData dataWithContentsOfFile:
+      [rootPath stringByAppendingPathComponent:@"duration_bracket_codes.bin"]];
+    if (!codes || codes.length != [manifest[@"bracket_code_count"] unsignedIntegerValue] || !codes.length) {
+      throw std::runtime_error("Invalid v5 model bundle: duration_bracket_codes.bin");
+    }
+    v5BracketCodes_.assign(static_cast<const int8_t *>(codes.bytes),
+                           static_cast<const int8_t *>(codes.bytes) + codes.length);
+  }
+
+  NSArray<NSString *> *v5DitFilenames() const {
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    // Diagnostic override: prefer the FP32 DiT when the bundle has one.
+    if ([[[NSProcessInfo processInfo] arguments] containsObject:@"--irodori-dit-fp32"]) {
+      [names addObject:@"dit_step_v5_fp32.mlpackage"];
+    }
+    if (v5Dit_) [names addObject:v5Dit_];
+    [names addObjectsFromArray:@[@"dit_step_v5_mixed_linear.mlpackage", @"dit_step_v5_fp32.mlpackage"]];
+    return names;
+  }
+
+  // The style condition: "Style: " + caption through the caption backbone, and its
+  // projected keys/values. Without a caption the condition is fully masked.
+  void prepareStyle(NSString *caption, NSMutableDictionary *metrics) {
+    NSString *trimmed = [caption stringByTrimmingCharactersInSet:
+      NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    const bool hasStyle = trimmed.length > 0;
+    const std::string key = hasStyle ? std::string("S") + caption.UTF8String : std::string("-");
+    metrics[@"captionEnabled"] = @(hasStyle ? 1 : 0);
+    metrics[@"captionCacheHit"] = @(key == v5StyleKey_ ? 1 : 0);
+    if (key == v5StyleKey_) return;
+    auto mark = Clock::now();
+    v5StyleKey_.clear();
+    if (hasStyle) {
+      auto ids = tokenizeV5([@"Style: " stringByAppendingString:caption]);
+      if (ids.size() > static_cast<size_t>(v5MaxStyleTokens_)) {
+        throw std::runtime_error("Irodori style instruction exceeds model limit (" +
+          std::to_string(v5MaxStyleTokens_) + " tokens); shorten the instruction");
+      }
+      const int64_t length = static_cast<int64_t>(ids.size());
+      Tensors inputs;
+      inputs.emplace("input_ids", Tensor::i({1, length}, std::move(ids)));
+      inputs.emplace("mask", Tensor::f({1, length}, std::vector<float>(length, 1.f)));
+      v5StyleState_ = std::move(run("caption_encoder", inputs).at("caption_state"));
+      v5StyleMask_ = Tensor::f({1, length}, std::vector<float>(length, 1.f));
+    } else {
+      v5StyleState_ = Tensor::f({1, 1, 512}, std::vector<float>(512, 0.f));
+      v5StyleMask_ = Tensor::f({1, 1}, {0.f});
+    }
+    v5StyleContext_ = run("context_kv_caption", {{"caption_state", v5StyleState_}});
+    v5StyleKey_ = key;
+    metrics[@"captionTokens"] = @(hasStyle ? v5StyleMask_.shape[1] : 0);
+    metrics[@"captionEncoderMs"] = @(elapsedMs(mark));
+  }
+
+  NSDictionary<NSString *, id> *synthesizeV5(NSString *text, NSString *caption,
+                                          IrodoriPcmCallback onPcm) {
+    const auto synthesisStarted = Clock::now();
+    if (transientReference_) releaseReferenceSessions();
+    NSMutableDictionary *metrics = [NSMutableDictionary dictionary];
+    metrics[@"modelVersion"] = @"v5-small-mf";
+    metrics[@"auxiliaryBackend"] = @"coreml-fp32";
+    size_t chunkCount = 0, streamedSamples = 0;
+    IrodoriPcmPrefix prefix(onPcm ? IrodoriPcmPrefix::Sink([&](const std::vector<int16_t> &chunk) {
+      if (chunkCount++ == 0) metrics[@"incrementalFirstPcmMs"] = @(elapsedMs(synthesisStarted));
+      streamedSamples += chunk.size();
+      onPcm([NSData dataWithBytes:chunk.data() length:chunk.size() * sizeof(int16_t)]);
+    }) : IrodoriPcmPrefix::Sink{});
+    if (profileInference_) metrics[@"physicalFootprintStartMiB"] = @(physicalFootprintMiB());
+    NSArray<NSString *> *arguments = [[NSProcessInfo processInfo] arguments];
+    const bool benchmark = [arguments containsObject:@"--irodori-benchmark"];
+
+    auto mark = Clock::now();
+    NSString *normalized = irodori_v5::NormalizeText(text);
+    if (normalized.length == 0) throw std::runtime_error("Text is empty after normalization");
+    auto ids = tokenizeV5(normalized);
+    metrics[@"tokenizeMs"] = @(elapsedMs(mark));
+    if (ids.size() <= 1) throw std::runtime_error("Text is empty after tokenization");
+    if (ids.size() > static_cast<size_t>(maxTextTokens_)) {
+      throw std::runtime_error("Irodori sentence exceeds model limit (tokens)");
+    }
+    const int64_t length = static_cast<int64_t>(ids.size());
+    metrics[@"textTokens"] = @(length);
+    if (benchmark) {
+      NSMutableArray<NSNumber *> *tokenIds = [NSMutableArray arrayWithCapacity:ids.size()];
+      for (int64_t id : ids) [tokenIds addObject:@(id)];
+      metrics[@"tokenIds"] = tokenIds;
+      metrics[@"normalizedText"] = normalized;
+    }
+    const auto layout = irodori_v5::BuildDurationLayout(ids, v5BracketCodes_, v5ScopePairs_);
+    if (benchmark) {
+      // Nonzero entries "row:column" of the layout matrices, for comparison with upstream.
+      NSMutableArray *silent = [NSMutableArray array], *scope = [NSMutableArray array],
+                     *pool = [NSMutableArray array];
+      const size_t n = layout.silent.size();
+      for (size_t i = 0; i < n; ++i) {
+        if (layout.silent[i] != 0) [silent addObject:@(i)];
+        for (size_t j = 0; j < n; ++j) {
+          if (layout.scope[i * n + j] != 0) [scope addObject:[NSString stringWithFormat:@"%zu:%zu:%g", i, j, layout.scope[i * n + j]]];
+          if (layout.pool[i * n + j] != 0) [pool addObject:[NSString stringWithFormat:@"%zu:%zu:%.6f", i, j, layout.pool[i * n + j]]];
+        }
+      }
+      // The Swift layer keeps only numbers and strings: pass the arrays as JSON.
+      NSData *json = [NSJSONSerialization dataWithJSONObject:@{
+        @"ids": metrics[@"tokenIds"], @"normalized": normalized,
+        @"silent": silent, @"scope": scope, @"pool": pool} options:0 error:nil];
+      metrics[@"v5DebugJson"] = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding];
+    }
+    const Tensor textMask = Tensor::f({1, length}, std::vector<float>(length, 1.f));
+    mark = Clock::now();
+    Tensors textInputs;
+    textInputs.emplace("input_ids", Tensor::i({1, length}, std::move(ids)));
+    textInputs.emplace("mask", textMask);
+    Tensors textOut = run("text_encoder", textInputs);
+    metrics[@"textEncoderMs"] = @(elapsedMs(mark));
+
+    const Tensors &speakerOut = referenceSpeaker_.empty() ? noRefSpeaker_ : referenceSpeaker_;
+    const Tensor &speaker = speakerOut.at("speaker_state");
+    const Tensor &speakerMask = speakerOut.at("speaker_mask");
+    prepareStyle(caption, metrics);
+
+    mark = Clock::now();
+    Tensors durationInputs;
+    durationInputs.emplace("text_state", textOut.at("text_state"));
+    durationInputs.emplace("text_mask", textMask);
+    durationInputs.emplace("speaker_state", speaker);
+    durationInputs.emplace("has_speaker", Tensor::f({1}, {referenceSpeaker_.empty() ? 0.f : 1.f}));
+    durationInputs.emplace("caption_state", v5StyleState_);
+    durationInputs.emplace("caption_mask", v5StyleMask_);
+    durationInputs.emplace("silent", Tensor::f({1, length}, layout.silent));
+    durationInputs.emplace("scope_matrix", Tensor::f({1, length, length}, layout.scope));
+    durationInputs.emplace("pool_matrix", Tensor::f({1, length, length}, layout.pool));
+    durationInputs.emplace("unit_start", Tensor::f({1, length}, layout.start));
+    const float logFrames = run("duration", durationInputs).at("log_frames").floats.at(0);
+    const double predictedFrames = std::expm1(static_cast<double>(logFrames));
+    if (!std::isfinite(predictedFrames)) throw std::runtime_error("Duration model returned invalid frame count");
+    metrics[@"durationMs"] = @(elapsedMs(mark));
+    metrics[@"predictedLatentFrames"] = @(predictedFrames);
+    metrics[@"durationSilentTokens"] = @(layout.silentCount);
+    metrics[@"durationScopeLinks"] = @(layout.scopeLinks);
+    metrics[@"durationBracketUnits"] = @(layout.units);
+    metrics[@"maxLatentFrames"] = @(maxLatentFrames_);
+    // Python round() (half to even), at least 0.5 s as upstream's default min_seconds.
+    const double rounded = std::nearbyint(predictedFrames);
+    if (rounded > maxLatentFrames_) {
+      throw std::runtime_error("Irodori sentence exceeds model limit (duration)");
+    }
+    int64_t frames = std::max<int64_t>(13, static_cast<int64_t>(rounded));
+    metrics[@"latentFrames"] = @(frames);
+
+    uint32_t seed = (benchmark && ![arguments containsObject:@"--irodori-benchmark-random-seed"]) ||
+      fixedSeed_ ? 12345u : std::random_device{}();
+    const NSUInteger seedIndex = [arguments indexOfObject:@"--irodori-seed"];
+    if (seedIndex != NSNotFound && seedIndex + 1 < arguments.count) {
+      seed = static_cast<uint32_t>(arguments[seedIndex + 1].longLongValue);
+    }
+    std::mt19937 random(seed);
+    std::normal_distribution<float> normal(0.f, 1.f);
+    std::vector<float> latent(frames * 32);
+    for (float &v : latent) v = normal(random);
+    // Diagnostic: start from noise saved by the PyTorch reference (raw float32, frames x 32).
+    const NSUInteger noiseIndex = [arguments indexOfObject:@"--irodori-noise-file"];
+    if (noiseIndex != NSNotFound && noiseIndex + 1 < arguments.count) {
+      NSData *noise = [NSData dataWithContentsOfFile:arguments[noiseIndex + 1]];
+      if (!noise || noise.length != latent.size() * sizeof(float)) {
+        throw std::runtime_error("Noise file does not match the predicted frame count");
+      }
+      std::memcpy(latent.data(), noise.bytes, noise.length);
+      metrics[@"noiseFromFile"] = @1;
+    }
+    if (benchmark || profileInference_) metrics[@"generationSeed"] = @(seed);
+    NSData *initialLatent = benchmark ?
+      [NSData dataWithBytes:latent.data() length:latent.size() * sizeof(float)] : nil;
+
+    mark = Clock::now();
+    Tensors contextInputs;
+    contextInputs.emplace("text_state", textOut.at("text_state"));
+    contextInputs.emplace("speaker_state", speaker);
+    Tensors context = runContext(contextInputs, metrics);
+    for (const auto &entry : v5StyleContext_) context.insert(entry);
+    metrics[@"contextKvMs"] = @(elapsedMs(mark));
+
+    const auto schedule = IrodoriSamplingSchedule(4, IrodoriSamplingGrid::linear);
+    metrics[@"samplingSteps"] = @4;
+    mark = Clock::now();
+    latent = runNativeDitV5(std::move(latent), frames, textMask, speakerMask, v5StyleMask_,
+                            context, schedule, metrics);
+    metrics[@"ditFourStepsMs"] = @(elapsedMs(mark));
+    metrics[@"ditSamplingMs"] = metrics[@"ditFourStepsMs"];
+    metrics[@"ditBackend"] = @"nativeCoreML";
+    metrics[@"nativeDitPrecision"] = nativeDitPrecision_;
+    // Diagnostic: write the sampled latent and the speaker condition (raw float32).
+    const NSUInteger dumpIndex = [arguments indexOfObject:@"--irodori-dump-latent"];
+    if (dumpIndex != NSNotFound && dumpIndex + 1 < arguments.count) {
+      NSString *path = arguments[dumpIndex + 1];
+      [[NSData dataWithBytes:latent.data() length:latent.size() * sizeof(float)] writeToFile:path atomically:YES];
+      [[NSData dataWithBytes:speaker.floats.data() length:speaker.floats.size() * sizeof(float)]
+        writeToFile:[path stringByAppendingString:@".speaker"] atomically:YES];
+    }
+    metrics[@"ditNeAllowed"] = @(nativeDitNeAllowed_ ? 1 : 0);
+    return finishSynthesis(std::move(latent), frames, metrics, onPcm ? &prefix : nullptr, prefix,
+                           chunkCount, streamedSamples, synthesisStarted, benchmark, initialLatent,
+                           {{@"textStateF32", &textOut.at("text_state")},
+                            {@"captionStateF32", &v5StyleState_},
+                            {@"speakerStateF32", &speaker}});
+  }
+
+  std::vector<float> runNativeDitV5(std::vector<float> latent, int64_t frames,
+                                    const Tensor &textMask, const Tensor &speakerMask,
+                                    const Tensor &styleMask, const Tensors &context,
+                                    const std::vector<IrodoriSamplingStep> &schedule,
+                                    NSMutableDictionary *metrics) {
+    if (frames < 1 || frames > maxLatentFrames_) {
+      throw std::runtime_error("Core ML DiT input shape is outside converted range");
+    }
+    auto setupStarted = Clock::now();
+    NSMutableDictionary<NSString *, MLFeatureValue *> *values = [NSMutableDictionary dictionary];
+    for (const auto &item : std::vector<std::pair<NSString *, const Tensor *>>{
+           {@"text_mask", &textMask}, {@"speaker_mask", &speakerMask}, {@"caption_mask", &styleMask}}) {
+      values[item.first] = [MLFeatureValue featureValueWithMultiArray:coreMLArray(*item.second)];
+    }
+    for (int layer = 0; layer < 12; ++layer) {
+      for (const char *kind : {"text", "speaker", "caption"}) {
+        for (const char *part : {"k", "v"}) {
+          const std::string name = std::string(kind) + "_" + part + "_" + std::to_string(layer);
+          const Tensor &state = context.at(name);
+          for (float value : state.floats) {
+            if (!std::isfinite(value)) throw std::runtime_error("Non-finite Core ML DiT input: " + name);
+          }
+          values[[NSString stringWithUTF8String:name.c_str()]] =
+            [MLFeatureValue featureValueWithMultiArray:coreMLArray(state)];
+        }
+      }
+    }
+    metrics[@"nativeDitSetupMs"] = @(elapsedMs(setupStarted));
+    Tensor timeInput = Tensor::f({1}, {1.f}), deltaInput = Tensor::f({1}, {0.f});
+    Tensor latentInput = Tensor::f({1, frames, 32}, std::move(latent));
+    for (size_t step = 0; step < schedule.size(); ++step) {
+      auto started = Clock::now();
+      const float delta = schedule[step].delta;
+      withInferencePool(innerPools_, [&] {
+        timeInput.floats[0] = schedule[step].time;
+        deltaInput.floats[0] = delta;
+        values[@"t"] = [MLFeatureValue featureValueWithMultiArray:coreMLArray(timeInput)];
+        values[@"delta_t"] = [MLFeatureValue featureValueWithMultiArray:coreMLArray(deltaInput)];
+        values[@"x_t"] = [MLFeatureValue featureValueWithMultiArray:coreMLArray(latentInput)];
+        NSError *error = nil;
+        MLDictionaryFeatureProvider *features = [[MLDictionaryFeatureProvider alloc]
+          initWithDictionary:values error:&error];
+        if (!features) throw std::runtime_error("Could not create Core ML DiT features");
+        id<MLFeatureProvider> result = [nativeDit_ predictionFromFeatures:features error:&error];
+        if (!result) {
+          throw std::runtime_error(std::string("Native Core ML DiT prediction failed: ") +
+            (error ? error.localizedDescription.UTF8String : "unknown error"));
+        }
+        MLMultiArray *velocity = [result featureValueForName:@"v_pred"].multiArrayValue;
+        if (!velocity || velocity.shape.count != 3 || velocity.shape[1].longLongValue != frames ||
+            velocity.shape[2].longLongValue != 32 ||
+            (velocity.dataType != MLMultiArrayDataTypeFloat32 &&
+             velocity.dataType != MLMultiArrayDataTypeFloat16)) {
+          throw std::runtime_error(std::string("Invalid native Core ML DiT output: ") +
+            (velocity ? [NSString stringWithFormat:@"shape %@ type %ld frames %lld",
+              velocity.shape, (long)velocity.dataType, frames].UTF8String : "missing v_pred"));
+        }
+        const bool half = velocity.dataType != MLMultiArrayDataTypeFloat32;
+        const int64_t timeStride = velocity.strides[1].longLongValue;
+        const int64_t channelStride = velocity.strides[2].longLongValue;
+        for (int64_t time = 0; time < frames; ++time) {
+          for (int64_t channel = 0; channel < 32; ++channel) {
+            const int64_t offset = time * timeStride + channel * channelStride;
+            const float value = half ? static_cast<float>(static_cast<const __fp16 *>(velocity.dataPointer)[offset])
+                                     : static_cast<const float *>(velocity.dataPointer)[offset];
+            if (!std::isfinite(value)) {
+              throw std::runtime_error("Core ML DiT produced non-finite velocity at step " +
+                std::to_string(step));
+            }
+            // MeanFlow: x <- x + v * (t_next - t), with t_next - t = -delta.
+            latentInput.floats[time * 32 + channel] -= delta * value;
+          }
+        }
+      });
+      metrics[[NSString stringWithFormat:@"nativeDitStep%zuMs", step]] = @(elapsedMs(started));
+    }
+    return std::move(latentInput.floats);
   }
 
  private:
@@ -1717,6 +2133,42 @@ class Engine {
     decoderPhaseNanos_[(stage - 1) * 3 + phase].fetch_add(elapsed, std::memory_order_relaxed);
   }
 
+  // Stage 0 accepts at most 768 frames. It is a semantic projection followed by a
+  // kernel-7 convolution, so longer v5 latents are run in overlapping windows; each
+  // window keeps 16 frames of context on both sides and only its exact center is kept.
+  Tensor runDecoderStageZero(Tensor latent) {
+    const int64_t frames = latent.shape.at(1);
+    if (frames <= 768) {
+      Tensors out = run("decoder_stage_0", {{"latent", std::move(latent)}});
+      return std::move(out.at("/decoder/model.0/Conv_output_0"));
+    }
+    constexpr int64_t window = 768, context = 16, step = window - 2 * context;
+    std::vector<float> output;
+    int64_t channels = 0;
+    for (int64_t start = 0; start < frames; start += step) {
+      const int64_t end = std::min(frames, start + step);
+      const int64_t left = std::max<int64_t>(0, std::min(start - context, frames - window));
+      const int64_t right = std::min(frames, left + window);
+      std::vector<float> slice(latent.floats.begin() + left * 32, latent.floats.begin() + right * 32);
+      Tensors out = run("decoder_stage_0",
+        {{"latent", Tensor::f({1, right - left, 32}, std::move(slice))}});
+      const Tensor &part = out.at("/decoder/model.0/Conv_output_0");
+      if (part.shape.size() != 3 || part.shape[2] != right - left) {
+        throw std::runtime_error("Unexpected decoder stage 0 output shape");
+      }
+      if (!channels) {
+        channels = part.shape[1];
+        output.assign(static_cast<size_t>(channels * frames), 0.f);
+      }
+      for (int64_t channel = 0; channel < channels; ++channel) {
+        std::copy(part.floats.begin() + channel * (right - left) + (start - left),
+                  part.floats.begin() + channel * (right - left) + (end - left),
+                  output.begin() + channel * frames + start);
+      }
+    }
+    return Tensor::f({1, channels, frames}, std::move(output));
+  }
+
   std::vector<float> decodeStaged(Tensor latent, NSMutableDictionary *metrics,
                                 IrodoriPcmPrefix *prefix = nullptr) {
     for (auto &value : decoderPhaseNanos_) value.store(0, std::memory_order_relaxed);
@@ -1740,8 +2192,7 @@ class Engine {
       metrics[[prefix stringByAppendingString:@"NonFinite"]] = @(nonFinite);
     };
     auto started = Clock::now();
-    Tensors stageZero = run("decoder_stage_0", {{"latent", std::move(latent)}});
-    Tensor current = std::move(stageZero.at("/decoder/model.0/Conv_output_0"));
+    Tensor current = runDecoderStageZero(std::move(latent));
     metrics[@"decoderStage0Ms"] = @(elapsedMs(started));
     recordStats(current, 0);
     started = Clock::now();
@@ -2132,6 +2583,19 @@ class Engine {
   bool hasFixedStage3_ = false;
   bool useCoreML_ = false;
   bool fastDiT_ = false;
+  // Irodori-TTS v5 (coreml-only.json format irodori-coreml-only-v5).
+  bool v5_ = false;
+  NSString *v5Dit_ = nil;
+  int64_t v5MaxTextTokens_ = 1024;
+  int64_t v5MaxStyleTokens_ = 256;
+  int64_t v5MaxLatentFrames_ = 1500;
+  std::vector<int8_t> v5BracketCodes_;
+  std::vector<std::pair<int64_t, int64_t>> v5ScopePairs_;
+  std::vector<std::pair<std::string, int64_t>> addedTokens_;
+  std::string v5StyleKey_;
+  Tensor v5StyleState_;
+  Tensor v5StyleMask_;
+  Tensors v5StyleContext_;
   std::string root_;
   size_t maxPieceBytes_ = 0;
 };

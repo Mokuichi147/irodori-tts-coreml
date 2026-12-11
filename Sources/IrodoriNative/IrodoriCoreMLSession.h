@@ -5,8 +5,10 @@
 
 class IrodoriCoreMLSession {
  public:
-  IrodoriCoreMLSession(NSString *root, const std::string &name)
-      : referenceEncoder_(name == "dacvae_encode") {
+  // deterministicReference: v5 encodes a reference with the posterior mean, as upstream
+  // does by default. v4.1 keeps the sampled latent of its deployed ONNX encoder.
+  IrodoriCoreMLSession(NSString *root, const std::string &name, bool deterministicReference = false)
+      : referenceEncoder_(name == "dacvae_encode"), deterministicReference_(deterministicReference) {
     NSString *component = referenceEncoder_ ? @"dacvae_encode_stats" :
       [NSString stringWithUTF8String:name.c_str()];
     NSString *base = [root stringByAppendingPathComponent:component];
@@ -128,6 +130,15 @@ class IrodoriCoreMLSession {
     if (mean.shape.size() != 3 || mean.shape[0] != 1 || mean.shape[1] != 32 ||
         mean.shape != scale.shape) throw std::runtime_error("Invalid reference statistics");
     const size_t frames = mean.shape[2];
+    if (deterministicReference_) {
+      std::vector<float> latent(mean.floats.size());
+      for (size_t channel = 0; channel < 32; ++channel) {
+        for (size_t frame = 0; frame < frames; ++frame) {
+          latent[frame * 32 + channel] = mean.floats[channel * frames + frame];
+        }
+      }
+      return {{"latent", Tensor::f({1, static_cast<int64_t>(frames), 32}, std::move(latent))}};
+    }
     std::normal_distribution<float> normal(0.f, 1.f);
     std::vector<float> latent(mean.floats.size());
     for (size_t channel = 0; channel < 32; ++channel) {
@@ -144,5 +155,6 @@ class IrodoriCoreMLSession {
   NSArray<NSString *> *inputs_;
   NSDictionary<NSString *, NSString *> *outputs_;
   bool referenceEncoder_;
+  bool deterministicReference_;
   std::default_random_engine random_{0};
 };

@@ -19,6 +19,25 @@ final class SpeechTextTests: XCTestCase {
         let text = "今日は散歩をして、帰ったら温かいご飯を作ります。"
         XCTAssertEqual(SpeechText.bisect(text)?.joined(), text)
     }
+    func testV5TagsArePreserved() {
+        XCTAssertEqual(SpeechText.prepare("[calm, measured narration]明日は**晴れ**です。<whisper>内緒です。</whisper>", preserveTags: true),
+                       "[calm, measured narration]明日は晴れです。<whisper>内緒です。</whisper>")
+        XCTAssertEqual(SpeechText.prepare("Hello [laugh] world.", preserveTags: true), "Hello [laugh] world.")
+        XCTAssertEqual(SpeechText.prepare("[公式サイト](https://example.com)を<emphasis>必ず</emphasis>見てください😊", preserveTags: true),
+                       "公式サイトを<emphasis>必ず</emphasis>見てください")
+        XCTAssertEqual(SpeechText.prepare("[sigh]<soft></soft>", preserveTags: true), "")
+        // Without preserveTags the previous cleaning is unchanged.
+        XCTAssertEqual(SpeechText.prepare("[sigh]はい。"), "sigh はい。")
+    }
+    func testV5SentencesKeepScopes() {
+        XCTAssertEqual(SpeechText.sentences("<slow>一文目。二文目。</slow>三文目。", preserveTags: true),
+                       ["<slow>一文目。</slow>", "<slow>二文目。</slow>", "三文目。"])
+        XCTAssertEqual(SpeechText.sentences("[excited!]やった！ [sigh]疲れた。", preserveTags: true),
+                       ["[excited!]やった！", "[sigh]疲れた。"])
+        XCTAssertEqual(SpeechText.sentences("はい。<whisper>小声で。", preserveTags: true), ["はい。", "<whisper>小声で。"])
+        XCTAssertEqual(SpeechText.bisect("<soft>今日は散歩をして、帰ったら温かいご飯を作ります。</soft>", preserveTags: true),
+                       ["<soft>今日は散歩をして、</soft>", "<soft>帰ったら温かいご飯を作ります。</soft>"])
+    }
     func testUnsafePathsAreRejected() {
         let root = URL(fileURLWithPath: "/tmp/models")
         for path in ["../voice.wav", "/outside", "x/../../y", "a//b", "https://example.com", "a\\b"] {

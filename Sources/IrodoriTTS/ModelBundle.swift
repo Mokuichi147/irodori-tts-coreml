@@ -25,6 +25,30 @@ public enum ModelBundle {
     public static let decoderAndDiT = ["dit_step_cached_mixed_linear_768", "decoder_stage_1_2d_fixed_w64",
                                       "decoder_stage_1_2d_fixed_w57", "decoder_stage_1_2d_w128",
                                       "decoder_stage_2_2d_fixed_w256", "decoder_stage_3_2d_w511"]
+    /// Irodori-TTS v5 Small MF components. The codec and watermark are the same as v4.1.
+    public static let v5Auxiliary = ["text_encoder", "caption_encoder", "speaker_encoder", "duration",
+                                     "context_kv_text", "context_kv_caption", "context_kv_speaker",
+                                     "dacvae_encode_stats", "decoder_stage_0"]
+    public static var v5RequiredPaths: [String] {
+        var paths = ["coreml-only.json", "config.json", "tokenizer/tokenizer.json", "audioseal.json",
+                     "duration_bracket_codes.bin"]
+        for name in v5Auxiliary { paths.append("\(name).json") }
+        for name in v5Auxiliary + ["decoder_stage_1_2d_fixed_w64", "decoder_stage_1_2d_fixed_w57",
+                                   "decoder_stage_1_2d_w128", "decoder_stage_2_2d_fixed_w256",
+                                   "decoder_stage_3_2d_w511", "audioseal_generator", "audioseal_detector"] {
+            paths += ["Manifest.json", "Data/com.apple.CoreML/model.mlmodel", "Data/com.apple.CoreML/weights/weight.bin"]
+                .map { "\(name).mlpackage/\($0)" }
+        }
+        return paths
+    }
+
+    /// The model generation of a bundle folder, from its coreml-only.json.
+    public static func isV5(at root: URL) -> Bool {
+        guard let url = try? safeURL("coreml-only.json", under: root), let data = try? Data(contentsOf: url),
+              let core = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return core["format"] as? String == "irodori-coreml-only-v5"
+    }
+
     public static var requiredPaths: [String] { paths(sharedDecoder: false) }
     public static var sharedDecoderRequiredPaths: [String] { paths(sharedDecoder: true) }
 
@@ -71,6 +95,31 @@ public enum ModelBundle {
         return target
     }
 
+    private static func validateV5(at root: URL, core: [String: Any]) throws {
+        guard let dit = core["dit"] as? String, dit.hasPrefix("dit_step_v5_"), dit.hasSuffix(".mlpackage"),
+              !dit.contains("/") else {
+            throw IrodoriError.invalid("Invalid v5 DiT package name")
+        }
+        let ditPaths = ["Manifest.json", "Data/com.apple.CoreML/model.mlmodel", "Data/com.apple.CoreML/weights/weight.bin"]
+            .map { "\(dit)/\($0)" }
+        for path in v5RequiredPaths + ditPaths {
+            let file = try safeURL(path, under: root)
+            let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+            guard attrs[.type] as? FileAttributeType == .typeRegular,
+                  (attrs[.size] as? NSNumber)?.int64Value ?? 0 > 0 else {
+                throw IrodoriError.invalid("Missing model file: \(path)")
+            }
+        }
+        for name in v5Auxiliary {
+            let meta = try JSONSerialization.jsonObject(with: Data(contentsOf: safeURL("\(name).json", under: root))) as? [String: Any]
+            guard meta?["compute_precision"] as? String == "float32",
+                  let inputs = meta?["inputs"] as? [String], !inputs.isEmpty,
+                  let outputs = meta?["outputs"] as? [String: String], !outputs.isEmpty else {
+                throw IrodoriError.invalid("Invalid FP32 component metadata: \(name)")
+            }
+        }
+    }
+
     public static func checksum(_ url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
@@ -110,6 +159,10 @@ public enum ModelBundle {
         let coreURL = try safeURL("coreml-only.json", under: root)
         let core = try JSONSerialization.jsonObject(with: Data(contentsOf: coreURL)) as? [String: Any]
         let sharedDecoder: Bool
+        if core?["format"] as? String == "irodori-coreml-only-v5" {
+            try validateV5(at: root, core: core ?? [:])
+            return
+        }
         switch core?["format"] as? String {
         case "irodori-coreml-only-v1": sharedDecoder = false
         case "irodori-coreml-only-v2":
