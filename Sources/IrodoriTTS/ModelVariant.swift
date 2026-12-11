@@ -4,24 +4,65 @@ import Foundation
 public enum ModelVariant: String, CaseIterable, Identifiable, Codable, Sendable {
     case standard
     case lightINT8 = "light-int8"
+    /// Irodori-TTS v5 Small MF (community conversion, macOS).
+    case v5
 
     public var id: String { rawValue }
-    public var title: String { self == .standard ? "現行版" : "軽量INT8版" }
-    public var approximateBytes: Int64 { self == .standard ? 2_991_687_169 : 1_962_744_724 }
-    public var minimumOS: String { self == .standard ? "iOS 17 / macOS 14" : "iOS 18 / macOS 15" }
+    public var title: String {
+        switch self {
+        case .standard: "現行版"
+        case .lightINT8: "軽量INT8版"
+        case .v5: "v5版"
+        }
+    }
+    public var approximateBytes: Int64 {
+        switch self {
+        case .standard: 2_991_687_169
+        case .lightINT8: 1_962_744_724
+        case .v5: V5Distribution.totalFileBytes
+        }
+    }
+    public var minimumOS: String {
+        switch self {
+        case .standard: "iOS 17 / macOS 14"
+        case .lightINT8: "iOS 18 / macOS 15"
+        case .v5: "macOS 14"
+        }
+    }
     public var isSupported: Bool {
-        if self == .standard { return true }
-        if #available(iOS 18, macOS 15, *) { return true }
-        return false
+        switch self {
+        case .standard: return true
+        case .lightINT8:
+            if #available(iOS 18, macOS 15, *) { return true }
+            return false
+        case .v5:
+            #if os(macOS)
+            return true
+            #else
+            return false
+            #endif
+        }
     }
 
     /// Standard remains pinned to its original commit. INT8 lives in the int8 subdirectory.
-    /// Applications may supply their own immutable manifest URL.
+    /// v5 is pinned to its release tag. Applications may supply their own immutable manifest URL.
     public var manifestURL: URL {
-        let revision = self == .standard ? "b02a670f0cb41c382844672fa8f0f03b3b9b8082" : "v0.2.0-int8"
-        let path = self == .standard ? "manifest.json" : "int8/manifest.json"
-        return URL(string: "https://huggingface.co/AILogDev/Irodori-TTS-v4.1-Small-MF-CoreML/resolve/\(revision)/\(path)")!
+        switch self {
+        case .standard, .lightINT8:
+            let revision = self == .standard ? "b02a670f0cb41c382844672fa8f0f03b3b9b8082" : "v0.2.0-int8"
+            let path = self == .standard ? "manifest.json" : "int8/manifest.json"
+            return URL(string: "https://huggingface.co/AILogDev/Irodori-TTS-v4.1-Small-MF-CoreML/resolve/\(revision)/\(path)")!
+        case .v5:
+            return URL(string: "https://huggingface.co/\(V5Distribution.repository)/resolve/\(V5Distribution.revision)/manifest.json")!
+        }
     }
+}
+
+/// Published location of the v5 distribution.
+enum V5Distribution {
+    static let repository = "Mokuichi147/Irodori-TTS-v5-Small-MF-CoreML"
+    static let revision = "v5-0.1.0"
+    static let totalFileBytes: Int64 = 4_269_128_359
 }
 
 public struct ModelBundleInformation: Sendable {
@@ -40,7 +81,8 @@ extension ModelBundle {
         let value = try manifest(from: Data(contentsOf: safeURL("manifest.json", under: root)))
         let text = try JSONSerialization.jsonObject(with: Data(contentsOf: safeURL("text_encoder.json", under: root))) as? [String: Any]
         let storage = text?["weight_storage"] as? String ?? "float32"
-        let variant: ModelVariant = storage.hasPrefix("int8-") ? .lightINT8 : .standard
+        let variant: ModelVariant = value.format == "irodori-coreml-distribution-v5" ? .v5
+            : storage.hasPrefix("int8-") ? .lightINT8 : .standard
         let bytes = try value.files.reduce(Int64(0)) { partial, file in
             let (sum, overflow) = partial.addingReportingOverflow(file.bytes)
             guard !overflow else { throw IrodoriError.invalid("Model size overflow") }

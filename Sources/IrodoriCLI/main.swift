@@ -42,7 +42,7 @@ private final class CollectedPCM: @unchecked Sendable {
             irodori benchmark --models DIR --cases FILE.json --output-directory DIR --report FILE.json [--reference FILE.wav] [--repeat N]
             irodori verify --models DIR
             irodori download --manifest HTTPS_URL_PINNED_TO_COMMIT --destination DIR
-            irodori download --variant standard|light-int8 --destination DIR
+            irodori download --variant standard|light-int8|v5 --destination DIR
             irodori info --models DIR
             irodori detect-watermark --models DIR --input FILE.wav
             Diagnostic native flags: --irodori-fixed-seed --irodori-seed 11 --irodori-diagnostics

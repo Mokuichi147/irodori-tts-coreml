@@ -120,6 +120,21 @@ public enum ModelBundle {
         }
     }
 
+    private static func verifyManifest(at root: URL, format: String, required: [String]) throws {
+        let manifest = try manifest(from: Data(contentsOf: safeURL("manifest.json", under: root)))
+        guard manifest.format == format else { throw IrodoriError.invalid("Model layout and manifest format differ") }
+        guard Set(required).isSubset(of: Set(manifest.files.map(\.path))) else {
+            throw IrodoriError.invalid("Manifest does not cover every required model file")
+        }
+        for entry in manifest.files {
+            let url = try safeURL(entry.path, under: root)
+            let size = try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber
+            guard size?.int64Value == entry.bytes, try checksum(url) == entry.sha256 else {
+                throw IrodoriError.invalid("Model checksum mismatch: \(entry.path)")
+            }
+        }
+    }
+
     public static func checksum(_ url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
@@ -140,6 +155,7 @@ public enum ModelBundle {
         switch value.format {
         case "irodori-coreml-distribution-v1": required = requiredPaths
         case "irodori-coreml-distribution-v2": required = sharedDecoderRequiredPaths
+        case "irodori-coreml-distribution-v5": required = v5RequiredPaths
         default: throw IrodoriError.invalid("Unsupported model manifest format")
         }
         guard !value.files.isEmpty,
@@ -161,6 +177,7 @@ public enum ModelBundle {
         let sharedDecoder: Bool
         if core?["format"] as? String == "irodori-coreml-only-v5" {
             try validateV5(at: root, core: core ?? [:])
+            if verifyHashes { try verifyManifest(at: root, format: "irodori-coreml-distribution-v5", required: v5RequiredPaths) }
             return
         }
         switch core?["format"] as? String {
@@ -201,20 +218,8 @@ public enum ModelBundle {
             }
         }
         if verifyHashes {
-            let manifest = try manifest(from: Data(contentsOf: root.appendingPathComponent("manifest.json")))
-            guard manifest.format == (sharedDecoder ? "irodori-coreml-distribution-v2" : "irodori-coreml-distribution-v1") else {
-                throw IrodoriError.invalid("Model layout and manifest format differ")
-            }
-            guard Set(required).isSubset(of: Set(manifest.files.map(\.path))) else {
-                throw IrodoriError.invalid("Manifest does not cover every required model file")
-            }
-            for entry in manifest.files {
-                let url = try safeURL(entry.path, under: root)
-                let size = try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber
-                guard size?.int64Value == entry.bytes, try checksum(url) == entry.sha256 else {
-                    throw IrodoriError.invalid("Model checksum mismatch: \(entry.path)")
-                }
-            }
+            try verifyManifest(at: root, format: sharedDecoder ? "irodori-coreml-distribution-v2" : "irodori-coreml-distribution-v1",
+                               required: required)
         }
     }
 }

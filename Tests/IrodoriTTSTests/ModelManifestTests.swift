@@ -47,6 +47,24 @@ final class ModelManifestTests: XCTestCase {
         object["format"] = "irodori-coreml-distribution-v3"
         XCTAssertThrowsError(try ModelBundle.manifest(from: JSONSerialization.data(withJSONObject: object)))
     }
+    func testV5ManifestAndVariant() throws {
+        let rows = ModelBundle.v5RequiredPaths.map {
+            ["path": $0, "bytes": 1, "sha256": String(repeating: "a", count: 64)] as [String: Any]
+        }
+        var object: [String: Any] = ["format": "irodori-coreml-distribution-v5", "bundleVersion": "test", "files": rows]
+        XCTAssertEqual(try ModelBundle.manifest(from: JSONSerialization.data(withJSONObject: object)).files.count, rows.count)
+        object["files"] = Array(rows.dropLast())
+        XCTAssertThrowsError(try ModelBundle.manifest(from: JSONSerialization.data(withJSONObject: object)))
+        XCTAssertEqual(ModelVariant.v5.manifestURL.absoluteString,
+            "https://huggingface.co/Mokuichi147/Irodori-TTS-v5-Small-MF-CoreML/resolve/v5-0.1.0/manifest.json")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        object["files"] = rows
+        try JSONSerialization.data(withJSONObject: object).write(to: root.appendingPathComponent("manifest.json"))
+        try Data("{}".utf8).write(to: root.appendingPathComponent("text_encoder.json"))
+        XCTAssertEqual(try ModelBundle.information(at: root).variant, .v5)
+    }
     func testIncompleteDuplicateOrMalformedManifest() throws {
         let variants: [(inout [[String: Any]]) -> Void] = [
             { $0.removeFirst() }, { $0.append($0[0]) },
